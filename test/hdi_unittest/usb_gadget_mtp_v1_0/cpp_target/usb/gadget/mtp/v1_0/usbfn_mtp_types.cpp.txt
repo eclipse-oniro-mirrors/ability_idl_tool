@@ -14,6 +14,8 @@
  */
 
 #include "v1_0/usbfn_mtp_types.h"
+#include <stdio.h>
+#include <unistd.h>
 #include <hdf_core_log.h>
 #include <message_parcel.h>
 #include <securec.h>
@@ -24,6 +26,15 @@ namespace Usb {
 namespace Gadget {
 namespace Mtp {
 namespace V1_0 {
+
+// fdsan owner tag for file descriptors while they are owned by the unmarshalling code in this file.
+// Tag layout: LOG_DOMAIN in the upper 32 bits, FDSAN_TAG_A in the lower 32 bits.
+static constexpr uint32_t FDSAN_TAG_A = 1;
+
+static uint64_t GetFdOwnerTag()
+{
+    return (static_cast<uint64_t>(LOG_DOMAIN) << 32) | FDSAN_TAG_A;
+}
 
 static bool ReadFileDescriptor(MessageParcel &data, int &fd);
 static bool WriteFileDescriptor(MessageParcel &data, int fd);
@@ -93,12 +104,16 @@ bool UsbFnMtpFileSliceBlockMarshalling(OHOS::MessageParcel& data, const OHOS::HD
     return true;
 }
 
-bool UsbFnMtpFileSliceBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Usb::Gadget::Mtp::V1_0::UsbFnMtpFileSlice& dataBlock)
+static bool UsbFnMtpFileSliceBlockUnmarshallingInner(OHOS::MessageParcel& data, OHOS::HDI::Usb::Gadget::Mtp::V1_0::UsbFnMtpFileSlice& dataBlock)
 {
     dataBlock.fd = -1;
     if (!ReadFileDescriptor(data, dataBlock.fd)) {
         HDF_LOGE("%{public}s: read dataBlock.fd failed!", __func__);
         return false;
+    }
+    // Take fdsan ownership of the fd as soon as it is read; it is released in UsbFnMtpFileSliceBlockUnmarshalling.
+    if (dataBlock.fd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.fd, 0, GetFdOwnerTag());
     }
 
     if (!data.ReadInt64(dataBlock.offset)) {
@@ -119,6 +134,23 @@ bool UsbFnMtpFileSliceBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::U
     if (!data.ReadUint32(dataBlock.transactionId)) {
         HDF_LOGE("%{public}s: read dataBlock.transactionId failed!", __func__);
         return false;
+    }
+    return true;
+}
+
+bool UsbFnMtpFileSliceBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Usb::Gadget::Mtp::V1_0::UsbFnMtpFileSlice& dataBlock)
+{
+    dataBlock.fd = -1;
+    if (!UsbFnMtpFileSliceBlockUnmarshallingInner(data, dataBlock)) {
+        if (dataBlock.fd >= 0) {
+            fdsan_close_with_tag(dataBlock.fd, GetFdOwnerTag());
+            dataBlock.fd = -1;
+        }
+        return false;
+    }
+    // On success the fd is handed over to the caller, which closes it with plain close(): drop the tag.
+    if (dataBlock.fd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.fd, GetFdOwnerTag(), 0);
     }
     return true;
 }

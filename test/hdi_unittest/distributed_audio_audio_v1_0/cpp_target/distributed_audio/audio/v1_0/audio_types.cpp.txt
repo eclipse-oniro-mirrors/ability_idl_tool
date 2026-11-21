@@ -14,6 +14,8 @@
  */
 
 #include "v1_0/audio_types.h"
+#include <stdio.h>
+#include <unistd.h>
 #include <hdf_core_log.h>
 #include <message_parcel.h>
 #include <securec.h>
@@ -23,6 +25,15 @@ namespace HDI {
 namespace DistributedAudio {
 namespace Audio {
 namespace V1_0 {
+
+// fdsan owner tag for file descriptors while they are owned by the unmarshalling code in this file.
+// Tag layout: LOG_DOMAIN in the upper 32 bits, FDSAN_TAG_A in the lower 32 bits.
+static constexpr uint32_t FDSAN_TAG_A = 1;
+
+static uint64_t GetFdOwnerTag()
+{
+    return (static_cast<uint64_t>(LOG_DOMAIN) << 32) | FDSAN_TAG_A;
+}
 
 template<typename ElementType>
 static bool WritePodArray(MessageParcel &parcel, const std::vector<ElementType> &data);
@@ -559,7 +570,7 @@ bool AudioMmapBufferDescriptorBlockMarshalling(OHOS::MessageParcel& data, const 
     return true;
 }
 
-bool AudioMmapBufferDescriptorBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::DistributedAudio::Audio::V1_0::AudioMmapBufferDescriptor& dataBlock)
+static bool AudioMmapBufferDescriptorBlockUnmarshallingInner(OHOS::MessageParcel& data, OHOS::HDI::DistributedAudio::Audio::V1_0::AudioMmapBufferDescriptor& dataBlock)
 {
     if (!ReadPodArray(data, dataBlock.memoryAddress)) {
         HDF_LOGE("%{public}s: failed to read dataBlock.memoryAddress", __func__);
@@ -570,6 +581,10 @@ bool AudioMmapBufferDescriptorBlockUnmarshalling(OHOS::MessageParcel& data, OHOS
     if (!ReadFileDescriptor(data, dataBlock.memoryFd)) {
         HDF_LOGE("%{public}s: read dataBlock.memoryFd failed!", __func__);
         return false;
+    }
+    // Take fdsan ownership of the fd as soon as it is read; it is released in AudioMmapBufferDescriptorBlockUnmarshalling.
+    if (dataBlock.memoryFd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.memoryFd, 0, GetFdOwnerTag());
     }
 
     if (!data.ReadInt32(dataBlock.totalBufferFrames)) {
@@ -598,6 +613,23 @@ bool AudioMmapBufferDescriptorBlockUnmarshalling(OHOS::MessageParcel& data, OHOS
         return false;
     }
     dataBlock.filePath = filePathCp;
+    return true;
+}
+
+bool AudioMmapBufferDescriptorBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::DistributedAudio::Audio::V1_0::AudioMmapBufferDescriptor& dataBlock)
+{
+    dataBlock.memoryFd = -1;
+    if (!AudioMmapBufferDescriptorBlockUnmarshallingInner(data, dataBlock)) {
+        if (dataBlock.memoryFd >= 0) {
+            fdsan_close_with_tag(dataBlock.memoryFd, GetFdOwnerTag());
+            dataBlock.memoryFd = -1;
+        }
+        return false;
+    }
+    // On success the fd is handed over to the caller, which closes it with plain close(): drop the tag.
+    if (dataBlock.memoryFd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.memoryFd, GetFdOwnerTag(), 0);
+    }
     return true;
 }
 

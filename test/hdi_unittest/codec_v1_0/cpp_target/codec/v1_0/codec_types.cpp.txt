@@ -14,6 +14,8 @@
  */
 
 #include "v1_0/codec_types.h"
+#include <stdio.h>
+#include <unistd.h>
 #include <hdf_core_log.h>
 #include <message_parcel.h>
 #include <securec.h>
@@ -22,6 +24,15 @@ namespace OHOS {
 namespace HDI {
 namespace Codec {
 namespace V1_0 {
+
+// fdsan owner tag for file descriptors while they are owned by the unmarshalling code in this file.
+// Tag layout: LOG_DOMAIN in the upper 32 bits, FDSAN_TAG_A in the lower 32 bits.
+static constexpr uint32_t FDSAN_TAG_A = 1;
+
+static uint64_t GetFdOwnerTag()
+{
+    return (static_cast<uint64_t>(LOG_DOMAIN) << 32) | FDSAN_TAG_A;
+}
 
 static bool ReadFileDescriptor(MessageParcel &data, int &fd);
 static bool WriteFileDescriptor(MessageParcel &data, int fd);
@@ -576,7 +587,7 @@ bool OmxCodecBufferBlockMarshalling(OHOS::MessageParcel& data, const OHOS::HDI::
     return true;
 }
 
-bool OmxCodecBufferBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Codec::V1_0::OmxCodecBuffer& dataBlock)
+static bool OmxCodecBufferBlockUnmarshallingInner(OHOS::MessageParcel& data, OHOS::HDI::Codec::V1_0::OmxCodecBuffer& dataBlock)
 {
     if (!data.ReadUint32(dataBlock.bufferId)) {
         HDF_LOGE("%{public}s: read dataBlock.bufferId failed!", __func__);
@@ -610,6 +621,10 @@ bool OmxCodecBufferBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Code
         HDF_LOGE("%{public}s: read dataBlock.fd failed!", __func__);
         return false;
     }
+    // Take fdsan ownership of the fd as soon as it is read; it is released in OmxCodecBufferBlockUnmarshalling.
+    if (dataBlock.fd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.fd, 0, GetFdOwnerTag());
+    }
 
     if (!data.ReadUint32(dataBlock.allocLen)) {
         HDF_LOGE("%{public}s: read dataBlock.allocLen failed!", __func__);
@@ -631,6 +646,10 @@ bool OmxCodecBufferBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Code
         HDF_LOGE("%{public}s: read dataBlock.fenceFd failed!", __func__);
         return false;
     }
+    // Take fdsan ownership of the fd as soon as it is read; it is released in OmxCodecBufferBlockUnmarshalling.
+    if (dataBlock.fenceFd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.fenceFd, 0, GetFdOwnerTag());
+    }
 
     {
         uint64_t enumTmp = 0;
@@ -649,6 +668,31 @@ bool OmxCodecBufferBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Code
     if (!data.ReadUint32(dataBlock.flag)) {
         HDF_LOGE("%{public}s: read dataBlock.flag failed!", __func__);
         return false;
+    }
+    return true;
+}
+
+bool OmxCodecBufferBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Codec::V1_0::OmxCodecBuffer& dataBlock)
+{
+    dataBlock.fd = -1;
+    dataBlock.fenceFd = -1;
+    if (!OmxCodecBufferBlockUnmarshallingInner(data, dataBlock)) {
+        if (dataBlock.fd >= 0) {
+            fdsan_close_with_tag(dataBlock.fd, GetFdOwnerTag());
+            dataBlock.fd = -1;
+        }
+        if (dataBlock.fenceFd >= 0) {
+            fdsan_close_with_tag(dataBlock.fenceFd, GetFdOwnerTag());
+            dataBlock.fenceFd = -1;
+        }
+        return false;
+    }
+    // On success the fd is handed over to the caller, which closes it with plain close(): drop the tag.
+    if (dataBlock.fd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.fd, GetFdOwnerTag(), 0);
+    }
+    if (dataBlock.fenceFd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.fenceFd, GetFdOwnerTag(), 0);
     }
     return true;
 }
