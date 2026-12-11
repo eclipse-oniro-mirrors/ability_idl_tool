@@ -61,6 +61,17 @@ private:
 
     void EmitCustomTypeUnmarshallingImpl(StringBuilder &sb, const AutoPtr<ASTStructType> &type) const;
 
+    void EmitCustomTypeUnmarshallingBody(StringBuilder &sb, const AutoPtr<ASTStructType> &type) const;
+
+    void EmitFdOwnerTagDefinition(StringBuilder &sb) const;
+
+    void EmitFdOwnerTagging(StringBuilder &sb, const std::vector<std::string> &fdNames,
+        const std::string &funcName, bool readByNestedStruct) const;
+
+    void CollectFdMemberNames(ASTStructType *type, const std::string &prefix, std::vector<std::string> &fdNames) const;
+
+    bool AstHasFdMember() const;
+
     void EmitBeginNamespace(StringBuilder &sb) override;
 
     void EmitEndNamespace(StringBuilder &sb) override;

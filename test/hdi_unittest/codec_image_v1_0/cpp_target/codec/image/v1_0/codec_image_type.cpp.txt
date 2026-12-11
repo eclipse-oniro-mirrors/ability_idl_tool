@@ -14,6 +14,8 @@
  */
 
 #include "v1_0/codec_image_type.h"
+#include <stdio.h>
+#include <unistd.h>
 #include <hdf_core_log.h>
 #include <message_parcel.h>
 #include <securec.h>
@@ -23,6 +25,15 @@ namespace HDI {
 namespace Codec {
 namespace Image {
 namespace V1_0 {
+
+// fdsan owner tag for file descriptors while they are owned by the unmarshalling code in this file.
+// Tag layout: LOG_DOMAIN in the upper 32 bits, FDSAN_TAG_A in the lower 32 bits.
+static constexpr uint32_t FDSAN_TAG_A = 1;
+
+static uint64_t GetFdOwnerTag()
+{
+    return (static_cast<uint64_t>(LOG_DOMAIN) << 32) | FDSAN_TAG_A;
+}
 
 static bool ReadFileDescriptor(MessageParcel &data, int &fd);
 static bool WriteFileDescriptor(MessageParcel &data, int fd);
@@ -162,7 +173,7 @@ bool CodecImageBufferBlockMarshalling(OHOS::MessageParcel& data, const OHOS::HDI
     return true;
 }
 
-bool CodecImageBufferBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Codec::Image::V1_0::CodecImageBuffer& dataBlock)
+static bool CodecImageBufferBlockUnmarshallingInner(OHOS::MessageParcel& data, OHOS::HDI::Codec::Image::V1_0::CodecImageBuffer& dataBlock)
 {
     if (!data.ReadUint32(dataBlock.id)) {
         HDF_LOGE("%{public}s: read dataBlock.id failed!", __func__);
@@ -181,6 +192,10 @@ bool CodecImageBufferBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Co
         HDF_LOGE("%{public}s: read dataBlock.fenceFd failed!", __func__);
         return false;
     }
+    // Take fdsan ownership of the fd as soon as it is read; it is released in CodecImageBufferBlockUnmarshalling.
+    if (dataBlock.fenceFd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.fenceFd, 0, GetFdOwnerTag());
+    }
 
     {
         uint64_t enumTmp = 0;
@@ -189,6 +204,23 @@ bool CodecImageBufferBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Co
             return false;
         }
         dataBlock.bufferRole = static_cast<OHOS::HDI::Codec::Image::V1_0::CodecImageRole>(enumTmp);
+    }
+    return true;
+}
+
+bool CodecImageBufferBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Codec::Image::V1_0::CodecImageBuffer& dataBlock)
+{
+    dataBlock.fenceFd = -1;
+    if (!CodecImageBufferBlockUnmarshallingInner(data, dataBlock)) {
+        if (dataBlock.fenceFd >= 0) {
+            fdsan_close_with_tag(dataBlock.fenceFd, GetFdOwnerTag());
+            dataBlock.fenceFd = -1;
+        }
+        return false;
+    }
+    // On success the fd is handed over to the caller, which closes it with plain close(): drop the tag.
+    if (dataBlock.fenceFd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.fenceFd, GetFdOwnerTag(), 0);
     }
     return true;
 }

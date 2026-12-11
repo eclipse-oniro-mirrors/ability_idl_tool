@@ -19,6 +19,7 @@
 
 namespace OHOS {
 namespace Idl {
+
 bool CppCustomTypesCodeEmitter::ResolveDirectory(const std::string &targetDirectory)
 {
     if (ast_->GetASTFileType() != ASTFileType::AST_TYPES) {
@@ -205,6 +206,10 @@ void CppCustomTypesCodeEmitter::EmitCustomTypesSourceFile()
     sb.Append("\n");
     EmitBeginNamespace(sb);
     sb.Append("\n");
+    if (AstHasFdMember()) {
+        EmitFdOwnerTagDefinition(sb);
+        sb.Append("\n");
+    }
     EmitUtilMethods(sb, true);
     sb.Append("\n");
     EmitUtilMethods(sb, false);
@@ -236,6 +241,12 @@ void CppCustomTypesCodeEmitter::GetSourceOtherLibInclusions(HeaderFile::HeaderFi
     headerFiles.emplace(HeaderFileType::OTHER_MODULES_HEADER_FILE, "hdf_core_log");
     headerFiles.emplace(HeaderFileType::OTHER_MODULES_HEADER_FILE, "securec");
     headerFiles.emplace(HeaderFileType::OTHER_MODULES_HEADER_FILE, "message_parcel");
+    if (AstHasFdMember()) {
+        // The fdsan API used by the unmarshalling functions to own the descriptors they read is
+        // declared in <stdio.h> on OpenHarmony.
+        headerFiles.emplace(HeaderFileType::C_STD_HEADER_FILE, "stdio");
+        headerFiles.emplace(HeaderFileType::C_STD_HEADER_FILE, "unistd");
+    }
 }
 
 void CppCustomTypesCodeEmitter::EmitCustomTypeDataProcess(StringBuilder &sb) const
@@ -296,10 +307,74 @@ void CppCustomTypesCodeEmitter::EmitCustomTypeUnmarshallingImpl(
     }
     std::string typeName = typeEmitter->EmitCppType();
     std::string objName("dataBlock");
+    std::string funcName = StringHelper::Format("%sBlockUnmarshalling", type->GetName().c_str());
+    std::vector<std::string> fdNames;
+    CollectFdMemberNames(type.Get(), "", fdNames);
 
-    sb.AppendFormat("bool %sBlockUnmarshalling(OHOS::MessageParcel& data, %s& %s)\n", type->GetName().c_str(),
-        typeName.c_str(), objName.c_str());
+    if (!fdNames.empty()) {
+        // File descriptors duplicated from the parcel must be closed whenever unmarshalling fails
+        // after they were read. The member emitters report a failed read by returning false, so the
+        // member reads are generated into a file-local helper and the public function below closes
+        // the descriptors with fdsan when the helper reports failure. While the helper runs, every
+        // descriptor it read carries the fdsan owner tag of this file; closing it with the tag makes
+        // fdsan report a descriptor that was already closed or taken over by someone else.
+        sb.AppendFormat("static bool %sInner(OHOS::MessageParcel& data, %s& %s)\n", funcName.c_str(),
+            typeName.c_str(), objName.c_str());
+        sb.Append("{\n");
+        EmitCustomTypeUnmarshallingBody(sb, type);
+        sb.Append("}\n");
+        sb.Append("\n");
+    }
+
+    sb.AppendFormat("bool %s(OHOS::MessageParcel& data, %s& %s)\n", funcName.c_str(), typeName.c_str(),
+        objName.c_str());
     sb.Append("{\n");
+
+    if (fdNames.empty()) {
+        EmitCustomTypeUnmarshallingBody(sb, type);
+        sb.Append("}\n");
+        return;
+    }
+
+    // Initializing every fd member to -1 first guarantees that a failure before an fd is read never
+    // closes an unrelated descriptor.
+    for (const auto &fdName : fdNames) {
+        sb.Append(TAB).AppendFormat("%s.%s = -1;\n", objName.c_str(), fdName.c_str());
+    }
+    sb.Append(TAB).AppendFormat("if (!%sInner(data, %s)) {\n", funcName.c_str(), objName.c_str());
+    for (const auto &fdName : fdNames) {
+        sb.Append(TAB).Append(TAB).AppendFormat("if (%s.%s >= 0) {\n", objName.c_str(), fdName.c_str());
+        sb.Append(TAB).Append(TAB).Append(TAB).AppendFormat("fdsan_close_with_tag(%s.%s, GetFdOwnerTag());\n",
+            objName.c_str(), fdName.c_str());
+        sb.Append(TAB).Append(TAB).Append(TAB).AppendFormat("%s.%s = -1;\n", objName.c_str(), fdName.c_str());
+        sb.Append(TAB).Append(TAB).Append("}\n");
+    }
+    sb.Append(TAB).Append(TAB).Append("return false;\n");
+    sb.Append(TAB).Append("}\n");
+    // The caller receives untagged descriptors, because it closes them with plain close().
+    sb.Append(TAB).Append(
+        "// On success the fd is handed over to the caller, which closes it with plain close(): drop the "
+        "tag.\n");
+    for (const auto &fdName : fdNames) {
+        sb.Append(TAB).AppendFormat("if (%s.%s >= 0) {\n", objName.c_str(), fdName.c_str());
+        sb.Append(TAB).Append(TAB).AppendFormat("fdsan_exchange_owner_tag(%s.%s, GetFdOwnerTag(), 0);\n",
+            objName.c_str(), fdName.c_str());
+        sb.Append(TAB).Append("}\n");
+    }
+    sb.Append(TAB).Append("return true;\n");
+    sb.Append("}\n");
+}
+
+void CppCustomTypesCodeEmitter::EmitCustomTypeUnmarshallingBody(
+    StringBuilder &sb, const AutoPtr<ASTStructType> &type) const
+{
+    AutoPtr<HdiTypeEmitter> typeEmitter = GetTypeEmitter(type.Get());
+    if (typeEmitter == nullptr) {
+        return;
+    }
+    std::string typeName = typeEmitter->EmitCppType();
+    std::string objName("dataBlock");
+    std::string funcName = StringHelper::Format("%sBlockUnmarshalling", type->GetName().c_str());
 
     if (type->IsPod()) {
         std::string objPtrName = StringHelper::Format("%sPtr", objName.c_str());
@@ -342,10 +417,94 @@ void CppCustomTypesCodeEmitter::EmitCustomTypeUnmarshallingImpl(
             } else {
                 typeEmitter->EmitCppUnMarshalling("data", name, sb, TAB);
             }
+
+            // From here on this function owns every descriptor the member read. The unmarshalling
+            // function of a nested struct drops the tags of its descriptors when it succeeds, so the
+            // tags of nested descriptors are applied again.
+            std::vector<std::string> memberFdNames;
+            bool readByNestedStruct = false;
+            if (memberType->IsFdType()) {
+                memberFdNames.push_back(name);
+            } else if (memberType->GetTypeKind() == TypeKind::TYPE_STRUCT) {
+                readByNestedStruct = true;
+                CollectFdMemberNames(static_cast<ASTStructType *>(memberType.Get()),
+                    StringHelper::Format("%s.", name.c_str()), memberFdNames);
+            }
+            EmitFdOwnerTagging(sb, memberFdNames, funcName, readByNestedStruct);
         }
     }
     sb.Append(TAB).AppendFormat("return true;\n", objName.c_str());
+}
+
+void CppCustomTypesCodeEmitter::CollectFdMemberNames(ASTStructType *type, const std::string &prefix,
+    std::vector<std::string> &fdNames) const
+{
+    for (size_t i = 0; i < type->GetMemberNumber(); i++) {
+        AutoPtr<ASTType> memberType = type->GetMemberType(i);
+        if (memberType == nullptr) {
+            continue;
+        }
+        std::string memberName = StringHelper::Format("%s%s", prefix.c_str(), type->GetMemberName(i).c_str());
+        if (memberType->IsFdType()) {
+            fdNames.push_back(memberName);
+        } else if (memberType->GetTypeKind() == TypeKind::TYPE_STRUCT) {
+            ASTStructType *structType = static_cast<ASTStructType *>(memberType.Get());
+            if (structType != type) {
+                CollectFdMemberNames(structType, StringHelper::Format("%s.", memberName.c_str()), fdNames);
+            }
+        }
+    }
+}
+
+bool CppCustomTypesCodeEmitter::AstHasFdMember() const
+{
+    for (size_t i = 0; i < ast_->GetTypeDefinitionNumber(); i++) {
+        AutoPtr<ASTType> type = ast_->GetTypeDefinition(i);
+        if (type == nullptr || type->GetTypeKind() != TypeKind::TYPE_STRUCT) {
+            continue;
+        }
+        std::vector<std::string> fdNames;
+        CollectFdMemberNames(static_cast<ASTStructType *>(type.Get()), "", fdNames);
+        if (!fdNames.empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void CppCustomTypesCodeEmitter::EmitFdOwnerTagDefinition(StringBuilder &sb) const
+{
+    sb.Append("// fdsan owner tag for file descriptors while they are owned by the unmarshalling code in this "
+              "file.\n");
+    sb.Append("// Tag layout: LOG_DOMAIN in the upper 32 bits, FDSAN_TAG_A in the lower 32 bits.\n");
+    sb.Append("static constexpr uint32_t FDSAN_TAG_A = 1;\n");
+    sb.Append("\n");
+    sb.Append("static uint64_t GetFdOwnerTag()\n");
+    sb.Append("{\n");
+    sb.Append(TAB).Append("return (static_cast<uint64_t>(LOG_DOMAIN) << 32) | FDSAN_TAG_A;\n");
     sb.Append("}\n");
+}
+
+void CppCustomTypesCodeEmitter::EmitFdOwnerTagging(StringBuilder &sb, const std::vector<std::string> &fdNames,
+    const std::string &funcName, bool readByNestedStruct) const
+{
+    for (const auto &fdName : fdNames) {
+        if (readByNestedStruct) {
+            sb.Append(TAB).Append(
+                "// The unmarshalling function of the nested struct drops the fdsan tag of its descriptors "
+                "when it\n");
+            sb.Append(TAB).AppendFormat(
+                "// succeeds; take ownership again. The fd is released in %s.\n", funcName.c_str());
+        } else {
+            sb.Append(TAB).AppendFormat(
+                "// Take fdsan ownership of the fd as soon as it is read; it is released in %s.\n",
+                funcName.c_str());
+        }
+        sb.Append(TAB).AppendFormat("if (%s >= 0) {\n", fdName.c_str());
+        sb.Append(TAB).Append(TAB).AppendFormat("fdsan_exchange_owner_tag(%s, 0, GetFdOwnerTag());\n",
+            fdName.c_str());
+        sb.Append(TAB).Append("}\n");
+    }
 }
 
 void CppCustomTypesCodeEmitter::EmitBeginNamespace(StringBuilder &sb)

@@ -14,6 +14,8 @@
  */
 
 #include "v1_0/media_key_system_types.h"
+#include <stdio.h>
+#include <unistd.h>
 #include <hdf_core_log.h>
 #include <message_parcel.h>
 #include <securec.h>
@@ -22,6 +24,15 @@ namespace OHOS {
 namespace HDI {
 namespace Drm {
 namespace V1_0 {
+
+// fdsan owner tag for file descriptors while they are owned by the unmarshalling code in this file.
+// Tag layout: LOG_DOMAIN in the upper 32 bits, FDSAN_TAG_A in the lower 32 bits.
+static constexpr uint32_t FDSAN_TAG_A = 1;
+
+static uint64_t GetFdOwnerTag()
+{
+    return (static_cast<uint64_t>(LOG_DOMAIN) << 32) | FDSAN_TAG_A;
+}
 
 template<typename ElementType>
 static bool WritePodArray(MessageParcel &parcel, const std::vector<ElementType> &data);
@@ -385,7 +396,7 @@ bool DrmBufferBlockMarshalling(OHOS::MessageParcel& data, const OHOS::HDI::Drm::
     return true;
 }
 
-bool DrmBufferBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Drm::V1_0::DrmBuffer& dataBlock)
+static bool DrmBufferBlockUnmarshallingInner(OHOS::MessageParcel& data, OHOS::HDI::Drm::V1_0::DrmBuffer& dataBlock)
 {
     if (!data.ReadUint32(dataBlock.bufferType)) {
         HDF_LOGE("%{public}s: read dataBlock.bufferType failed!", __func__);
@@ -396,6 +407,10 @@ bool DrmBufferBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Drm::V1_0
     if (!ReadFileDescriptor(data, dataBlock.fd)) {
         HDF_LOGE("%{public}s: read dataBlock.fd failed!", __func__);
         return false;
+    }
+    // Take fdsan ownership of the fd as soon as it is read; it is released in DrmBufferBlockUnmarshalling.
+    if (dataBlock.fd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.fd, 0, GetFdOwnerTag());
     }
 
     if (!data.ReadUint32(dataBlock.bufferLen)) {
@@ -421,6 +436,23 @@ bool DrmBufferBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Drm::V1_0
     if (!data.ReadUint32(dataBlock.sharedMemType)) {
         HDF_LOGE("%{public}s: read dataBlock.sharedMemType failed!", __func__);
         return false;
+    }
+    return true;
+}
+
+bool DrmBufferBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Drm::V1_0::DrmBuffer& dataBlock)
+{
+    dataBlock.fd = -1;
+    if (!DrmBufferBlockUnmarshallingInner(data, dataBlock)) {
+        if (dataBlock.fd >= 0) {
+            fdsan_close_with_tag(dataBlock.fd, GetFdOwnerTag());
+            dataBlock.fd = -1;
+        }
+        return false;
+    }
+    // On success the fd is handed over to the caller, which closes it with plain close(): drop the tag.
+    if (dataBlock.fd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.fd, GetFdOwnerTag(), 0);
     }
     return true;
 }

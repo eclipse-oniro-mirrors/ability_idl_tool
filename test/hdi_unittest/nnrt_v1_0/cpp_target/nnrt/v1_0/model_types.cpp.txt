@@ -14,6 +14,8 @@
  */
 
 #include "v1_0/model_types.h"
+#include <stdio.h>
+#include <unistd.h>
 #include <hdf_core_log.h>
 #include <message_parcel.h>
 #include <securec.h>
@@ -22,6 +24,15 @@ namespace OHOS {
 namespace HDI {
 namespace Nnrt {
 namespace V1_0 {
+
+// fdsan owner tag for file descriptors while they are owned by the unmarshalling code in this file.
+// Tag layout: LOG_DOMAIN in the upper 32 bits, FDSAN_TAG_A in the lower 32 bits.
+static constexpr uint32_t FDSAN_TAG_A = 1;
+
+static uint64_t GetFdOwnerTag()
+{
+    return (static_cast<uint64_t>(LOG_DOMAIN) << 32) | FDSAN_TAG_A;
+}
 
 template<typename ElementType>
 static bool ReadPodArray(MessageParcel &parcel, std::vector<ElementType> &data);
@@ -108,7 +119,7 @@ bool TensorBlockMarshalling(OHOS::MessageParcel& data, const OHOS::HDI::Nnrt::V1
     return true;
 }
 
-bool TensorBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Nnrt::V1_0::Tensor& dataBlock)
+static bool TensorBlockUnmarshallingInner(OHOS::MessageParcel& data, OHOS::HDI::Nnrt::V1_0::Tensor& dataBlock)
 {
     const char* nameCp = data.ReadCString();
     if (nameCp == nullptr) {
@@ -144,10 +155,32 @@ bool TensorBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Nnrt::V1_0::
         HDF_LOGE("%{public}s: read dataBlock.data failed!", __func__);
         return false;
     }
+    // The unmarshalling function of the nested struct drops the fdsan tag of its descriptors when it
+    // succeeds; take ownership again. The fd is released in TensorBlockUnmarshalling.
+    if (dataBlock.data.fd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.data.fd, 0, GetFdOwnerTag());
+    }
 
     if (!ReadPodArray(data, dataBlock.quantParams)) {
         HDF_LOGE("%{public}s: failed to read dataBlock.quantParams", __func__);
         return false;
+    }
+    return true;
+}
+
+bool TensorBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Nnrt::V1_0::Tensor& dataBlock)
+{
+    dataBlock.data.fd = -1;
+    if (!TensorBlockUnmarshallingInner(data, dataBlock)) {
+        if (dataBlock.data.fd >= 0) {
+            fdsan_close_with_tag(dataBlock.data.fd, GetFdOwnerTag());
+            dataBlock.data.fd = -1;
+        }
+        return false;
+    }
+    // On success the fd is handed over to the caller, which closes it with plain close(): drop the tag.
+    if (dataBlock.data.fd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.data.fd, GetFdOwnerTag(), 0);
     }
     return true;
 }

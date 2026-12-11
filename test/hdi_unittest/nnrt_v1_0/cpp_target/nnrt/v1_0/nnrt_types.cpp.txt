@@ -14,6 +14,8 @@
  */
 
 #include "v1_0/nnrt_types.h"
+#include <stdio.h>
+#include <unistd.h>
 #include <hdf_core_log.h>
 #include <message_parcel.h>
 #include <securec.h>
@@ -22,6 +24,15 @@ namespace OHOS {
 namespace HDI {
 namespace Nnrt {
 namespace V1_0 {
+
+// fdsan owner tag for file descriptors while they are owned by the unmarshalling code in this file.
+// Tag layout: LOG_DOMAIN in the upper 32 bits, FDSAN_TAG_A in the lower 32 bits.
+static constexpr uint32_t FDSAN_TAG_A = 1;
+
+static uint64_t GetFdOwnerTag()
+{
+    return (static_cast<uint64_t>(LOG_DOMAIN) << 32) | FDSAN_TAG_A;
+}
 
 static bool ReadFileDescriptor(MessageParcel &data, int &fd);
 static bool WriteFileDescriptor(MessageParcel &data, int fd);
@@ -135,12 +146,16 @@ bool SharedBufferBlockMarshalling(OHOS::MessageParcel& data, const OHOS::HDI::Nn
     return true;
 }
 
-bool SharedBufferBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Nnrt::V1_0::SharedBuffer& dataBlock)
+static bool SharedBufferBlockUnmarshallingInner(OHOS::MessageParcel& data, OHOS::HDI::Nnrt::V1_0::SharedBuffer& dataBlock)
 {
     dataBlock.fd = -1;
     if (!ReadFileDescriptor(data, dataBlock.fd)) {
         HDF_LOGE("%{public}s: read dataBlock.fd failed!", __func__);
         return false;
+    }
+    // Take fdsan ownership of the fd as soon as it is read; it is released in SharedBufferBlockUnmarshalling.
+    if (dataBlock.fd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.fd, 0, GetFdOwnerTag());
     }
 
     if (!data.ReadUint32(dataBlock.bufferSize)) {
@@ -156,6 +171,23 @@ bool SharedBufferBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Nnrt::
     if (!data.ReadUint32(dataBlock.dataSize)) {
         HDF_LOGE("%{public}s: read dataBlock.dataSize failed!", __func__);
         return false;
+    }
+    return true;
+}
+
+bool SharedBufferBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Nnrt::V1_0::SharedBuffer& dataBlock)
+{
+    dataBlock.fd = -1;
+    if (!SharedBufferBlockUnmarshallingInner(data, dataBlock)) {
+        if (dataBlock.fd >= 0) {
+            fdsan_close_with_tag(dataBlock.fd, GetFdOwnerTag());
+            dataBlock.fd = -1;
+        }
+        return false;
+    }
+    // On success the fd is handed over to the caller, which closes it with plain close(): drop the tag.
+    if (dataBlock.fd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.fd, GetFdOwnerTag(), 0);
     }
     return true;
 }
@@ -231,7 +263,7 @@ bool IOTensorBlockMarshalling(OHOS::MessageParcel& data, const OHOS::HDI::Nnrt::
     return true;
 }
 
-bool IOTensorBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Nnrt::V1_0::IOTensor& dataBlock)
+static bool IOTensorBlockUnmarshallingInner(OHOS::MessageParcel& data, OHOS::HDI::Nnrt::V1_0::IOTensor& dataBlock)
 {
     const char* nameCp = data.ReadCString();
     if (nameCp == nullptr) {
@@ -266,6 +298,28 @@ bool IOTensorBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Nnrt::V1_0
     if (!OHOS::HDI::Nnrt::V1_0::SharedBufferBlockUnmarshalling(data, dataBlock.data)) {
         HDF_LOGE("%{public}s: read dataBlock.data failed!", __func__);
         return false;
+    }
+    // The unmarshalling function of the nested struct drops the fdsan tag of its descriptors when it
+    // succeeds; take ownership again. The fd is released in IOTensorBlockUnmarshalling.
+    if (dataBlock.data.fd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.data.fd, 0, GetFdOwnerTag());
+    }
+    return true;
+}
+
+bool IOTensorBlockUnmarshalling(OHOS::MessageParcel& data, OHOS::HDI::Nnrt::V1_0::IOTensor& dataBlock)
+{
+    dataBlock.data.fd = -1;
+    if (!IOTensorBlockUnmarshallingInner(data, dataBlock)) {
+        if (dataBlock.data.fd >= 0) {
+            fdsan_close_with_tag(dataBlock.data.fd, GetFdOwnerTag());
+            dataBlock.data.fd = -1;
+        }
+        return false;
+    }
+    // On success the fd is handed over to the caller, which closes it with plain close(): drop the tag.
+    if (dataBlock.data.fd >= 0) {
+        fdsan_exchange_owner_tag(dataBlock.data.fd, GetFdOwnerTag(), 0);
     }
     return true;
 }
