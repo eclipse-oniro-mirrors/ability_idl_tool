@@ -1,0 +1,1 @@
+[IDL-GEN]: Option 'intf-type sa' must set option '-d out'.
