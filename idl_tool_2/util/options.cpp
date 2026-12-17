@@ -77,7 +77,7 @@ bool Options::Parse(int argc, char *argv[])
 
     while ((op = getopt_long_only(argc, argv, optSupportArgs, g_longOpts, &optIndex)) != -1) {
         if (optind > 0 && optind <= argc) {
-            ret = ParseSingle(op, std::string(argv[optind - 1]));
+            ret = ParseSingle(op, std::string(argv[optind - 1])) && ret;
         }
     }
 
@@ -349,6 +349,17 @@ bool Options::CheckSaOptions()
 
     if (sourceFiles.empty() && !DoSaveMetadata()) {
         Logger::E(TAG, "Option 'intf-type sa' must set idl file.");
+        return false;
+    }
+
+    if (!doGenerateCode && !doDumpAST && !DoDumpMetadata() && !DoSaveMetadata()) {
+        Logger::E(TAG, "Option 'intf-type sa' must set option 'gen-cpp', 'gen-rust', 'gen-ts', "
+            "'dump-ast', 'dump-metadata' or 's'.");
+        return false;
+    }
+
+    if (doGenerateCode && !doOutDir) {
+        Logger::E(TAG, "Option 'intf-type sa' must set option '-d out'.");
         return false;
     }
 

@@ -1,0 +1,1 @@
+[IDL-GEN]: invalid interface type set: 'invalid', please input hdi/sa.
